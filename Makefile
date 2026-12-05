@@ -7,6 +7,7 @@ all:	test
 gen:
 	$(RM) go.mod go.sum
 	$(GO) mod init github.com/ricardobranco777/httpseek
+	$(GO) mod edit -go=1.27.0
 	$(GO) mod tidy
 
 test:
