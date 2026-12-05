@@ -62,8 +62,10 @@ func (m *Metadata) Equal(other *Metadata) bool {
 }
 
 // ApplyValidators adds conditional headers to a request (for conditional GETs).
+// Weak ETags are not sent in If-Match, since it requires strong comparison
+// and would always fail; they are still checked against the response.
 func (m *Metadata) ApplyValidators(h http.Header) {
-	if m.ETag != "" {
+	if m.ETag != "" && !strings.HasPrefix(m.ETag, "W/") {
 		h.Set("If-Match", m.ETag)
 	}
 	if m.LastModified != "" {

@@ -5,7 +5,9 @@ package httpseek
 import (
 	"bytes"
 	"log"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -82,4 +84,20 @@ func TestNoopLogger(t *testing.T) {
 
 func TestLogFuncImplementsLogger(t *testing.T) {
 	var _ Logger = LogFunc(func(level, msg string, args ...any) {})
+}
+
+func TestSetLoggerConcurrent(t *testing.T) {
+	defer SetLogger(nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				SetLogger(NoopLogger())
+				req, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+				logRequest(req, false)
+				SetLogger(nil)
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -89,6 +89,22 @@ func TestApplyValidatorsSetsPreconditionHeaders(t *testing.T) {
 	}
 }
 
+func TestApplyValidatorsSkipsWeakETag(t *testing.T) {
+	meta := Metadata{
+		ETag:         `W/"xyz"`,
+		LastModified: "Wed, 07 Nov 2025 12:00:00 GMT",
+	}
+	h := make(http.Header)
+	meta.ApplyValidators(h)
+
+	if got := h.Get("If-Match"); got != "" {
+		t.Errorf("expected no If-Match for weak ETag, got %q", got)
+	}
+	if got := h.Get("If-Unmodified-Since"); got == "" {
+		t.Error("expected If-Unmodified-Since to be set")
+	}
+}
+
 func TestApplyValidatorsEmptyDoesNothing(t *testing.T) {
 	h := make(http.Header)
 	m := &Metadata{}

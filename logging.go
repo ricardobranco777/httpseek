@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"sync/atomic"
 )
 
 // Logger is a minimal interface for debug/error logging.
@@ -33,15 +34,27 @@ func NoopLogger() Logger {
 	return LogFunc(func(string, string, ...any) {})
 }
 
-var logger Logger
+var logger atomic.Pointer[Logger]
 
 // SetLogger sets an optional logger for debug output.
-// If nil, no logs are emitted.
+// If nil, no logs are emitted. It is safe for concurrent use.
 func SetLogger(l Logger) {
-	logger = l
+	if l == nil {
+		logger.Store(nil)
+		return
+	}
+	logger.Store(&l)
+}
+
+func getLogger() Logger {
+	if l := logger.Load(); l != nil {
+		return *l
+	}
+	return nil
 }
 
 func logRequest(req *http.Request, body bool) {
+	logger := getLogger()
 	if logger == nil {
 		return
 	}
@@ -53,6 +66,7 @@ func logRequest(req *http.Request, body bool) {
 }
 
 func logResponse(resp *http.Response, body bool) {
+	logger := getLogger()
 	if logger == nil {
 		return
 	}

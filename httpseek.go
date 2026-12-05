@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -25,14 +26,22 @@ var (
 	_ io.ReadSeekCloser = (*HTTPFile)(nil)
 )
 
+// ErrModified is returned when the remote file changed after it was opened.
+var ErrModified = errors.New("httpseek: remote file was modified")
+
 // New returns a HTTPFile. If client is nil, http.DefaultClient is used.
 func New(url string, client *http.Client) (*HTTPFile, error) {
+	return NewWithContext(context.Background(), url, client)
+}
+
+// NewWithContext is like New but uses ctx for the initial HEAD request.
+func NewWithContext(ctx context.Context, url string, client *http.Client) (*HTTPFile, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
 
 	// HEAD request to determine file size and range support
-	req, err := http.NewRequest(http.MethodHead, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -80,17 +89,28 @@ func (r *HTTPFile) Close() error {
 // Read issues a GET with Range corresponding to the current offset.
 func (r *HTTPFile) Read(p []byte) (int, error) {
 	n, err := r.ReadAt(p, r.off)
-	if err == nil || errors.Is(err, io.EOF) {
-		r.off += int64(n)
+	r.off += int64(n)
+	if err == io.EOF && n > 0 {
+		err = nil
 	}
 	return n, err
 }
 
-// ReadAt reads up to len(p) bytes starting at offset.
+// ReadAt reads len(p) bytes starting at offset.
+// As required by io.ReaderAt, it returns a non-nil error when n < len(p),
+// returning io.EOF when the end of the file is reached.
 // It does not affect the current seek position and is safe for concurrent use.
 func (r *HTTPFile) ReadAt(p []byte, offset int64) (int, error) {
+	return r.ReadAtContext(context.Background(), p, offset)
+}
+
+// ReadAtContext is like ReadAt but uses ctx for the HTTP request.
+func (r *HTTPFile) ReadAtContext(ctx context.Context, p []byte, offset int64) (int, error) {
 	if offset < 0 {
 		return 0, errors.New("httpseek: invalid offset")
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	if offset >= r.Length {
 		return 0, io.EOF
@@ -101,7 +121,7 @@ func (r *HTTPFile) ReadAt(p []byte, offset int64) (int, error) {
 		end = r.Length - 1
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, r.url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -119,21 +139,54 @@ func (r *HTTPFile) ReadAt(p []byte, offset int64) (int, error) {
 	logResponse(resp, false)
 
 	switch resp.StatusCode {
-	case http.StatusPartialContent, http.StatusOK:
+	case http.StatusPartialContent:
+		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
+		if !ok || start != offset {
+			return 0, fmt.Errorf("httpseek: unexpected Content-Range %q for offset %d",
+				resp.Header.Get("Content-Range"), offset)
+		}
+	case http.StatusOK:
+		// The server ignored the Range header and is sending the whole file.
+		if offset != 0 {
+			return 0, errors.New("httpseek: server ignored Range request")
+		}
+	case http.StatusPreconditionFailed:
+		return 0, ErrModified
 	default:
 		return 0, fmt.Errorf("httpseek: unexpected HTTP status %s", resp.Status)
 	}
 
 	meta := extractMetadata(resp.Header)
 	if !r.Equal(meta) {
-		return 0, fmt.Errorf("httpseek: metadata mismatch")
+		return 0, ErrModified
 	}
 
 	n, err := io.ReadFull(resp.Body, p[:end-offset+1])
-	if err == io.ErrUnexpectedEOF || err == io.EOF {
-		err = nil
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err == nil && n < len(p) {
+		err = io.EOF
 	}
 	return n, err
+}
+
+// contentRangeStart returns the first byte position of a
+// "bytes start-end/total" Content-Range header value.
+func contentRangeStart(cr string) (int64, bool) {
+	rest, ok := strings.CutPrefix(cr, "bytes ")
+	if !ok {
+		return 0, false
+	}
+	first, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	if err != nil || start < 0 {
+		return 0, false
+	}
+	return start, true
 }
 
 // Seek sets the offset for the next Read.

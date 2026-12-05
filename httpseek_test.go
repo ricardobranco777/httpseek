@@ -4,12 +4,16 @@ package httpseek
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // serveBytes creates an httptest.Server that supports Range requests for given data.
@@ -300,5 +304,205 @@ func TestReadSeekerReadEOF(t *testing.T) {
 	n, err := r.Read(buf)
 	if n != 0 || err != io.EOF {
 		t.Fatalf("expected EOF, got n=%d err=%v", n, err)
+	}
+}
+
+// serveContent serves data via http.ServeContent, which implements Range
+// and conditional requests. setup may add response headers (e.g. ETag).
+func serveContent(data string, setup func(w http.ResponseWriter)) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if setup != nil {
+			setup(w)
+		}
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
+	}))
+}
+
+func TestReadAtShortReadReturnsEOF(t *testing.T) {
+	srv := serveContent("0123456789", nil)
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	buf := make([]byte, 5)
+	n, err := r.ReadAt(buf, 8)
+	if n != 2 || err != io.EOF {
+		t.Fatalf("expected n=2 err=EOF, got n=%d err=%v", n, err)
+	}
+	if got := string(buf[:n]); got != "89" {
+		t.Fatalf("got %q want %q", got, "89")
+	}
+
+	// Works with io.SectionReader, which relies on the ReaderAt contract.
+	got, err := io.ReadAll(io.NewSectionReader(r, 3, 100))
+	if err != nil || string(got) != "3456789" {
+		t.Fatalf("SectionReader: got %q err=%v", got, err)
+	}
+}
+
+func TestReadAtZeroLength(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader("0123456789"))
+	}))
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	before := requests.Load()
+	if n, err := r.ReadAt(nil, 3); n != 0 || err != nil {
+		t.Fatalf("expected 0, nil; got n=%d err=%v", n, err)
+	}
+	if requests.Load() != before {
+		t.Fatal("zero-length ReadAt issued a request")
+	}
+}
+
+func TestReadAtServerIgnoresRange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", "10")
+		w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// At offset 0 a full 200 response is still usable.
+	buf := make([]byte, 3)
+	if n, err := r.ReadAt(buf, 0); n != 3 || err != nil || string(buf) != "012" {
+		t.Fatalf("offset 0: got n=%d err=%v data=%q", n, err, buf[:n])
+	}
+
+	// At other offsets it must not return bytes from the start of the file.
+	n, err := r.ReadAt(buf, 5)
+	if err == nil {
+		t.Fatalf("expected error, got n=%d data=%q", n, buf[:n])
+	}
+}
+
+func TestReadAtWrongContentRange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "10")
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 0-2/10")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write([]byte("012"))
+	}))
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	buf := make([]byte, 3)
+	if _, err := r.ReadAt(buf, 5); err == nil {
+		t.Fatal("expected error for mismatched Content-Range")
+	}
+}
+
+func TestReadAtTruncatedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "10")
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 0-4/10")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write([]byte("01")) // connection closes before all 5 bytes are sent
+	}))
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	buf := make([]byte, 5)
+	if n, err := r.ReadAt(buf, 0); err == nil {
+		t.Fatalf("expected error for truncated body, got n=%d", n)
+	}
+}
+
+func TestReadAtWeakETag(t *testing.T) {
+	srv := serveContent("0123456789", func(w http.ResponseWriter) {
+		w.Header().Set("ETag", `W/"abc"`)
+	})
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	buf := make([]byte, 3)
+	if n, err := r.ReadAt(buf, 2); n != 3 || err != nil || string(buf) != "234" {
+		t.Fatalf("got n=%d err=%v data=%q", n, err, buf[:n])
+	}
+}
+
+func TestReadAtModified(t *testing.T) {
+	var etag atomic.Value
+	etag.Store(`"v1"`)
+	srv := serveContent("0123456789", func(w http.ResponseWriter) {
+		w.Header().Set("ETag", etag.Load().(string))
+	})
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	etag.Store(`"v2"`)
+	buf := make([]byte, 3)
+	if _, err := r.ReadAt(buf, 0); !errors.Is(err, ErrModified) {
+		t.Fatalf("expected ErrModified, got %v", err)
+	}
+}
+
+func TestReadAtContextCanceled(t *testing.T) {
+	srv := serveContent("0123456789", nil)
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.ReadAtContext(ctx, make([]byte, 3), 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, err := NewWithContext(ctx, srv.URL, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestReadDoesNotReturnEOFWithData(t *testing.T) {
+	srv := serveContent("abcdef", nil)
+	defer srv.Close()
+
+	r, err := New(srv.URL, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r.Seek(-2, io.SeekEnd)
+	buf := make([]byte, 4)
+	if n, err := r.Read(buf); n != 2 || err != nil {
+		t.Fatalf("expected n=2 err=nil, got n=%d err=%v", n, err)
+	}
+	if n, err := r.Read(buf); n != 0 || err != io.EOF {
+		t.Fatalf("expected n=0 err=EOF, got n=%d err=%v", n, err)
 	}
 }
